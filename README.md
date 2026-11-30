@@ -47,6 +47,10 @@ detect resume ──► wait for network ──► check layers ──► backgr
 - **From ZIP:** download `network_layer_recovery.zip` from the [Releases](https://github.com/danzig666/qgis-network-layer-recovery/releases/latest) page. Then in QGIS, go to *Plugins → Manage and Install Plugins → Install from ZIP*.
 - **For development:** copy or symlink the `network_layer_recovery` folder into `%APPDATA%\QGIS\QGIS3\profiles\default\python\plugins\`.
 
+### Making a release
+
+Bump `version=` and the changelog in `network_layer_recovery/metadata.txt`, optionally add `release_notes/vX.Y.Z.md`, merge to `main`, then push a matching tag (`git tag vX.Y.Z && git push origin vX.Y.Z`) or run *Actions → Release → Run workflow*. The [Release workflow](.github/workflows/release.yml) builds `network_layer_recovery.zip` and publishes the release.
+
 Works with QGIS 3.22+ (Qt5) and QGIS 4 (Qt6) (`supportsQt6=True`).
 
 ## Limitations

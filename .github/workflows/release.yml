@@ -1,0 +1,86 @@
+name: Release
+
+# Builds network_layer_recovery.zip and publishes a GitHub release.
+#
+# Trigger either way:
+#   - push a tag:          git tag v1.2.0 && git push origin v1.2.0
+#   - or run it manually:  Actions -> Release -> Run workflow (on main);
+#     the tag is taken from "version=" in network_layer_recovery/metadata.txt.
+#
+# Release notes come from release_notes/<tag>.md if that file exists,
+# otherwise from the matching changelog entry in metadata.txt.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          version=$(sed -n 's/^version=//p' network_layer_recovery/metadata.txt | tr -d '\r')
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            tag="${GITHUB_REF_NAME}"
+            if [ "${tag}" != "v${version}" ]; then
+              echo "::error::Tag ${tag} does not match metadata.txt version ${version}"
+              exit 1
+            fi
+          else
+            tag="v${version}"
+          fi
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: Check syntax
+        run: python3 -m py_compile network_layer_recovery/*.py
+
+      - name: Build plugin ZIP
+        run: |
+          mkdir -p dist/network_layer_recovery
+          cp network_layer_recovery/*.py network_layer_recovery/metadata.txt \
+             network_layer_recovery/icon.png dist/network_layer_recovery/
+          cp LICENSE dist/network_layer_recovery/
+          (cd dist && zip -r network_layer_recovery.zip network_layer_recovery)
+          unzip -l dist/network_layer_recovery.zip
+
+      - name: Release notes
+        env:
+          TAG: ${{ steps.ver.outputs.tag }}
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          if [ -f "release_notes/${TAG}.md" ]; then
+            cp "release_notes/${TAG}.md" dist/notes.md
+          else
+            # changelog entry: lines after "    <version>" up to the next version line
+            tr -d '\r' < network_layer_recovery/metadata.txt | awk -v v="$VERSION" '
+              /^changelog=/ { sub(/^changelog=/, "    "); inlog=1 }
+              !inlog { next }
+              /^[a-zA-Z_]+=/ && !/^changelog=/ { exit }
+              /^    [0-9]+\.[0-9]+(\.[0-9]+)?[[:space:]]*$/ { cur=$1; next }
+              cur==v { sub(/^    /, ""); print }
+            ' > dist/notes.md
+            printf '\n### Install / upgrade\nDownload `network_layer_recovery.zip` below, then in QGIS go to *Plugins → Manage and Install Plugins → Install from ZIP*, and restart QGIS.\n' >> dist/notes.md
+          fi
+          cat dist/notes.md
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/network_layer_recovery.zip --clobber
+            gh release edit "$TAG" --notes-file dist/notes.md
+          else
+            gh release create "$TAG" dist/network_layer_recovery.zip \
+              --title "$TAG" --notes-file dist/notes.md --target "$GITHUB_SHA"
+          fi
