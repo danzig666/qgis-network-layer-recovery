@@ -19,6 +19,10 @@ _BOOL_FIELDS = [
      "External drives suffer from the same stale-handle problem after sleep."),
     ("include_local", "Include ALL file-based layers (also local disks)",
      "Normally only UNC paths and mapped network drives are handled."),
+    ("reopen_sqlite", "Always reopen GeoPackage / SQLite layers",
+     "Their write connection can be dead after sleep while reading still works "
+     "(commit fails with 'disk I/O error'), so a read test cannot clear them. "
+     "All layers of the same file are reopened together."),
     ("allow_full_reopen", "Re-create the data provider if a plain reload is not enough",
      "Uses setDataSource() with the same source; style and properties are kept."),
 ]

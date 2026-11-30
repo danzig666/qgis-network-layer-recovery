@@ -24,6 +24,9 @@ DEFAULTS = {
     "network_timeout_s": 180,
     # Background read test per broken file; slower files are not reopened.
     "preflight_timeout_s": 15,
+    # Always reopen GeoPackage/SQLite vector layers: their shared write handle
+    # can be dead while reads still work, so no read test can clear them.
+    "reopen_sqlite": True,
     # Re-create the provider with setDataSource() if reload() is not enough.
     "allow_full_reopen": True,
 }

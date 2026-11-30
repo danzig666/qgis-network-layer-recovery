@@ -15,6 +15,18 @@ GDAL call would freeze QGIS.
 
 Layers in edit mode are never touched: re-creating an OGR provider during an
 edit session can silently discard the edit buffer.
+
+GeoPackage / SQLite layers need special care.  QGIS reads them through
+pooled connections that are reopened on demand, but writes go through the
+provider's own dataset, which QGIS shares among every layer of the same
+file.  After a sleep that shared SQLite handle can be dead ("disk I/O
+error" on commit) while reads still work, so a read test cannot detect it
+and a reload() of one layer re-attaches to the same dead handle as long as
+another layer of that file still holds it.  Such files are therefore always
+reopened, all their layers together: every layer is first moved to an
+equivalent source (an extra default-valued open option), which drops the
+last reference to the old dataset and closes it, then moved back to its
+original source on a freshly opened dataset.
 """
 
 import os
@@ -41,6 +53,16 @@ from .preflight import FAILED, OK, Preflight
 LOG_TAG = "Network Layer Recovery"
 
 FILE_PROVIDERS = {"gdal", "ogr", "delimitedtext", "spatialite", "mdal", "pdal"}
+
+SQLITE_EXTS = {".gpkg", ".gpkx", ".sqlite", ".db", ".spatialite"}
+
+# An open option that is equal to the driver default, used only to make QGIS
+# open a separate dataset for the same file (see module docstring).
+_EQUIVALENT_OPTION = {
+    ".gpkg": "LIST_ALL_TABLES=AUTO",
+    ".gpkx": "LIST_ALL_TABLES=AUTO",
+}
+_EQUIVALENT_OPTION_DEFAULT = "LIST_ALL_TABLES=NO"  # OGR SQLite driver default
 
 
 def log(message, level=None):
@@ -96,6 +118,26 @@ def _vector_edit_caps(layer):
     if provider is None:
         return 0
     return _flags_to_int(provider.capabilities()) & EDIT_CAPS_MASK
+
+
+def is_sqlite_vector(layer, path):
+    """OGR vector layer on a GeoPackage / SQLite file (shared write handle)."""
+    return (isinstance(layer, QgsVectorLayer) and layer.providerType() == "ogr"
+            and os.path.splitext(path)[1].lower() in SQLITE_EXTS)
+
+
+def equivalent_source(source, path):
+    """Same data source with one extra open option set to its default value."""
+    option = _EQUIVALENT_OPTION.get(os.path.splitext(path)[1].lower(),
+                                    _EQUIVALENT_OPTION_DEFAULT)
+    token = "|option:" + option
+    if token.lower() in source.lower():
+        return None  # already carries it; cannot make a distinct variant
+    # "|subset=" swallows the rest of an OGR URI, so insert before it.
+    idx = source.find("|subset=")
+    if idx == -1:
+        return source + token
+    return source[:idx] + token + source[idx:]
 
 
 def is_busy_editing(layer):
@@ -177,10 +219,12 @@ def check_health(layer, snapshot):
     return True, ""
 
 
-def full_reopen(layer):
+def full_reopen(layer, source=None):
     """Re-create the data provider in place (keeps id, style, joins...)."""
-    source, name, provider_type = layer.source(), layer.name(), layer.providerType()
+    name, provider_type = layer.name(), layer.providerType()
     subset = layer.subsetString() if isinstance(layer, QgsVectorLayer) else None
+    if source is None:
+        source = layer.source()
     options = QgsDataProvider.ProviderOptions()
     options.transformContext = QgsProject.instance().transformContext()
     layer.setDataSource(source, name, provider_type, options)
@@ -204,6 +248,7 @@ class RecoveryReport:
         self.healthy = 0
         self.reloaded = []  # names
         self.reopened = []
+        self.sqlite_reopened = []  # names, GeoPackage/SQLite group reopen
         self.failed = []  # (name, why)
         self.skipped_editing = []
         self.unreachable = []  # (name, path)
@@ -215,7 +260,7 @@ class RecoveryReport:
 
     @property
     def touched(self):
-        return len(self.reloaded) + len(self.reopened)
+        return len(self.reloaded) + len(self.reopened) + len(self.sqlite_reopened)
 
     @property
     def problems(self):
@@ -253,6 +298,8 @@ class RecoveryReport:
         sections = [
             ("Reloaded (provider reopened)", self.reloaded),
             ("Fully re-created (setDataSource)", self.reopened),
+            ("GeoPackage/SQLite connection reopened (all layers of the file together)",
+             self.sqlite_reopened),
             ("Failed", [f"{n} - {why}" for n, why in self.failed]),
             ("Not reopened - the file could not be opened in the background "
              "(locked or too slow), so QGIS did not touch it; retry later",
@@ -319,6 +366,7 @@ class RecoveryEngine(QObject):
         self._required = 1
         self._timeout = 0
         self._canvas_frozen = False
+        self._reopen_sqlite = True
 
     @property
     def running(self):
@@ -335,6 +383,7 @@ class RecoveryEngine(QObject):
             return False
         self._reset()
         self._force = force
+        self._reopen_sqlite = config.get("reopen_sqlite")
         self._report = RecoveryReport(reason, force)
         self._phase_start = time.time()
 
@@ -354,6 +403,17 @@ class RecoveryEngine(QObject):
             if classifier is not None and not classifier.is_candidate(path):
                 continue
             self._targets[layer.id()] = path
+        if classifier is None and self._reopen_sqlite:
+            # A GeoPackage/SQLite file can only get a fresh connection when all
+            # its layers are reopened together, so add the unselected ones.
+            keys = {_file_key(p) for lid, p in self._targets.items()
+                    if is_sqlite_vector(QgsProject.instance().mapLayer(lid), p)}
+            for layer in QgsProject.instance().mapLayers().values():
+                if layer.id() in self._targets or layer.providerType() != "ogr":
+                    continue
+                path = layer_file_path(layer)
+                if path and _file_key(path) in keys:
+                    self._targets[layer.id()] = path
         self._report.candidates = len(self._targets)
 
         log(f"Recovery started ({reason}{', force' if force else ''}); "
@@ -493,9 +553,18 @@ class RecoveryEngine(QObject):
             layer = project.mapLayer(lid)
             if layer is None:
                 continue
-            key = _file_key(self._targets[lid])
-            if key in self._broken or is_busy_editing(layer):
-                continue  # already known broken / never probe edit sessions
+            path = self._targets[lid]
+            key = _file_key(path)
+            if key in self._broken:
+                continue
+            if self._reopen_sqlite and is_sqlite_vector(layer, path):
+                # Reads can succeed while the shared write handle is dead,
+                # so no read test can clear these files.  (An edit-mode layer
+                # makes the whole file skipped and reported later.)
+                self._broken[key] = "GeoPackage/SQLite write handle cannot be verified"
+                continue
+            if is_busy_editing(layer):
+                continue  # never probe edit sessions
             t0 = time.time()
             ok, why = check_health(layer, self.snapshot)
             self._note_time(time.time() - t0, layer.name(), "check")
@@ -539,7 +608,8 @@ class RecoveryEngine(QObject):
         self._preflight = None
 
         project = QgsProject.instance()
-        self._queue = []
+        self._queue = []  # items: [lid] or ("sqlite", [lids of one file])
+        groups = {}
         for lid, path in self._targets.items():
             key = _file_key(path)
             layer = project.mapLayer(lid)
@@ -552,7 +622,13 @@ class RecoveryEngine(QObject):
             if elapsed > SLOW_OP_S:
                 self._report.slow.append((elapsed, layer.name(), "background open"))
             if status == OK:
-                self._queue.append(lid)
+                if is_sqlite_vector(layer, path):
+                    if key not in groups:
+                        groups[key] = []
+                        self._queue.append(("sqlite", groups[key]))
+                    groups[key].append(lid)
+                else:
+                    self._queue.append([lid])
             else:
                 self._report.not_reopenable.append((layer.name(), f"{status}: {msg}"))
                 log(f"{layer.name()}: not reopened, background open {status} ({msg})",
@@ -576,14 +652,25 @@ class RecoveryEngine(QObject):
             self.iface.mapCanvas().refreshAllLayers()
             self._finish()
             return
-        lid = self._queue.pop(0)
-        layer = QgsProject.instance().mapLayer(lid)
-        if layer is not None:
-            done = self._queue_total - len(self._queue)
-            self.status.emit(f"Recovering layers {done}/{self._queue_total}: {layer.name()}")
-            t0 = time.time()
-            self._recover_layer(layer)
-            self._note_time(time.time() - t0, layer.name(), "recover")
+        item = self._queue.pop(0)
+        done = self._queue_total - len(self._queue)
+        project = QgsProject.instance()
+        if isinstance(item, tuple):
+            layers = [lyr for lyr in (project.mapLayer(lid) for lid in item[1]) if lyr]
+            if layers:
+                label = os.path.basename(self._targets.get(layers[0].id(), "")) or layers[0].name()
+                self.status.emit(f"Recovering {done}/{self._queue_total}: {label} "
+                                 f"({len(layers)} layer(s))")
+                t0 = time.time()
+                self._recover_sqlite_group(layers)
+                self._note_time(time.time() - t0, label, f"reopen {len(layers)} layer(s)")
+        else:
+            layer = project.mapLayer(item[0])
+            if layer is not None:
+                self.status.emit(f"Recovering layers {done}/{self._queue_total}: {layer.name()}")
+                t0 = time.time()
+                self._recover_layer(layer)
+                self._note_time(time.time() - t0, layer.name(), "recover")
         self._timer.start(0)  # yield to the event loop between layers
 
     def _note_time(self, seconds, name, op):
@@ -629,6 +716,60 @@ class RecoveryEngine(QObject):
         else:
             self._report.failed.append((name, why2))
             log(f"{name}: recovery failed ({why2})", Qgis.MessageLevel.Warning)
+
+    def _recover_sqlite_group(self, layers):
+        """Reopen every layer of one GeoPackage/SQLite file on a fresh dataset."""
+        editing = [lyr for lyr in layers if is_busy_editing(lyr)]
+        if editing:
+            # An editing layer keeps the old shared connection alive, so the
+            # other layers would just re-attach to it.  Leave the file alone.
+            names = ", ".join(lyr.name() for lyr in editing)
+            for lyr in layers:
+                self._report.skipped_editing.append(
+                    lyr.name() if lyr in editing
+                    else f"{lyr.name()} (same file as {names}, which is in edit mode)")
+            log(f"{os.path.basename(self._targets[layers[0].id()])}: skipped, "
+                f"{names} in edit mode", Qgis.MessageLevel.Warning)
+            return
+
+        originals = {}
+        moved = []
+        try:
+            # Step 1: move every layer off the original dataset so QGIS
+            # closes it (the last reference to the dead handle goes away).
+            for lyr in layers:
+                source = lyr.source()
+                variant = equivalent_source(source, self._targets[lyr.id()])
+                if variant is None:
+                    continue
+                originals[lyr.id()] = source
+                full_reopen(lyr, variant)
+                moved.append(lyr)
+            # Step 2: back to the original source, now on a fresh dataset.
+            for lyr in moved:
+                full_reopen(lyr, originals[lyr.id()])
+        except Exception as exc:
+            log(f"GeoPackage/SQLite reopen raised {exc!r}", Qgis.MessageLevel.Warning)
+            for lyr in moved:  # never leave a layer on the variant source
+                if lyr.source() != originals[lyr.id()]:
+                    try:
+                        full_reopen(lyr, originals[lyr.id()])
+                    except Exception:
+                        pass
+
+        for lyr in layers:
+            if lyr not in moved:
+                self._recover_layer(lyr)  # fallback: plain reload / setDataSource
+                continue
+            ok, why = check_health(lyr, self.snapshot)
+            if ok:
+                self._report.sqlite_reopened.append(lyr.name())
+                self.snapshot.capture([lyr])
+                lyr.triggerRepaint()
+                log(f"{lyr.name()}: GeoPackage/SQLite connection reopened")
+            else:
+                self._report.failed.append((lyr.name(), why))
+                log(f"{lyr.name()}: recovery failed ({why})", Qgis.MessageLevel.Warning)
 
     def _unfreeze(self):
         if self._canvas_frozen:
