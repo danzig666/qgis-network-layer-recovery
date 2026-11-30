@@ -7,7 +7,7 @@ description=Reopens file-based layers on network drives after Windows sleep/hibe
 about=When a project is opened from an SMB share / mapped network drive and the PC sleeps, the GDAL/OGR handles held by QGIS go stale. Even after Windows reconnects the share, some rasters fail to render and some vector layers cannot be edited.
     This plugin detects system resume (Windows power notifications plus a wall-clock gap fallback), waits until the network shares are reachable again (probing in a background thread so QGIS never freezes) and then reopens the data provider of every affected layer. Layers in edit mode are never touched automatically.
     A manual "Recover network layers" command and a "Recover selected layers" command are also provided.
-version=1.1.1
+version=1.2.0
 author=danzig666
 email=5346511+danzig666@users.noreply.github.com
 category=Layers
@@ -18,7 +18,10 @@ repository=https://github.com/danzig666/qgis-network-layer-recovery
 icon=icon.png
 experimental=True
 deprecated=False
-changelog=1.1.1
+changelog=1.2.0
+    - Fix: GeoPackage/SQLite layers could still fail to save after wake-up ("disk I/O error" on commit) although they drew fine. Their write connection is shared by all layers of the file and a read test cannot see that it is dead, so these files are now always reopened after resume, all layers of the file together, on a fresh connection (setting "Always reopen GeoPackage / SQLite layers", on by default)
+    - "Recover selected layers" on a GeoPackage layer also reopens the other layers of the same file, since the connection is only replaced when all of them let go of it
+    1.1.1
     - Fix: a long processing task or plugin that blocked QGIS for over 60 s was mistaken for a sleep and started a recovery run. The fallback detector now measures time actually spent asleep (QueryUnbiasedInterruptTime), and a busy main thread is only logged
     1.1.0
     - Only broken layers are reopened: every layer gets a cheap health check first (a manual run on a healthy 600+ layer project now takes seconds instead of many minutes)
