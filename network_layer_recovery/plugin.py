@@ -137,8 +137,16 @@ class NetworkLayerRecoveryPlugin:
     def _on_layers_added(self, layers):
         # Providers are ready immediately, but defer so we never slow down
         # project loading.
-        QTimer.singleShot(0, lambda: self.snapshot.capture(
-            [lyr for lyr in layers if QgsProject.instance().mapLayer(lyr.id()) is not None]))
+        # Remember the ids now: a layer may be removed (and its Python wrapper
+        # deleted) before the timer fires, e.g. temporary layers of other plugins.
+        layer_ids = [lyr.id() for lyr in layers]
+
+        def capture():
+            project = QgsProject.instance()
+            alive = [project.mapLayer(lid) for lid in layer_ids]
+            self.snapshot.capture([lyr for lyr in alive if lyr is not None])
+
+        QTimer.singleShot(0, capture)
 
     def _on_resumed(self, reason):
         log(f"Resume detected ({reason})")
