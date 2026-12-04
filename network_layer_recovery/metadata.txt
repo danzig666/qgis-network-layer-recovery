@@ -16,7 +16,7 @@ homepage=https://github.com/danzig666/qgis-network-layer-recovery
 tracker=https://github.com/danzig666/qgis-network-layer-recovery/issues
 repository=https://github.com/danzig666/qgis-network-layer-recovery
 icon=icon.png
-experimental=True
+experimental=False
 deprecated=False
 changelog=1.2.1
     - Fix: "RuntimeError: wrapped C/C++ object of type QgsVectorLayer has been deleted" at QGIS start-up (seen with QGIS 4.4). A layer removed right after it was added (e.g. a temporary layer of another plugin) was still accessed by the deferred capability snapshot; the snapshot now keeps layer ids and looks the layers up again when it runs
