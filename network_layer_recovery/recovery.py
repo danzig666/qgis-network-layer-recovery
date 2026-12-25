@@ -219,6 +219,15 @@ def check_health(layer, snapshot):
     return True, ""
 
 
+def _nodata_settings(layer):
+    """[(band, use source nodata, user nodata ranges)] of a raster layer."""
+    provider = layer.dataProvider() if isinstance(layer, QgsRasterLayer) else None
+    if provider is None:
+        return []
+    return [(band, provider.useSourceNoDataValue(band), provider.userNoDataValues(band))
+            for band in range(1, provider.bandCount() + 1)]
+
+
 def full_reopen(layer, source=None):
     """Re-create the data provider in place (keeps id, style, joins...)."""
     name, provider_type = layer.name(), layer.providerType()
@@ -227,7 +236,17 @@ def full_reopen(layer, source=None):
         source = layer.source()
     options = QgsDataProvider.ProviderOptions()
     options.transformContext = QgsProject.instance().transformContext()
+    crs, nodata = layer.crs(), _nodata_settings(layer)
     layer.setDataSource(source, name, provider_type, options)
+    # setDataSource() resets these to what the file says.
+    if crs.isValid() and layer.crs() != crs:
+        layer.setCrs(crs)
+    if nodata and layer.isValid():
+        provider = layer.dataProvider()
+        for band, use_source, ranges in nodata:
+            if band <= provider.bandCount():
+                provider.setUseSourceNoDataValue(band, use_source)
+                provider.setUserNoDataValue(band, ranges)
     if subset and layer.subsetString() != subset:
         layer.setSubsetString(subset)
 

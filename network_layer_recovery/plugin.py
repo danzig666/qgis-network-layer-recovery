@@ -190,7 +190,7 @@ class NetworkLayerRecoveryPlugin:
 
     def _on_finished(self, report):
         self._clear_status()
-        problems = report.failed or report.skipped_editing or report.unreachable
+        problems = report.problems
         if not problems and not report.touched and report.reason.startswith("resume"):
             return  # nothing to say
         level = Qgis.MessageLevel.Warning if problems else Qgis.MessageLevel.Success

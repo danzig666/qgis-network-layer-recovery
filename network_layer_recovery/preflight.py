@@ -30,6 +30,11 @@ _SIDECARS = {".shp": (".shx", ".dbf")}
 
 
 def _read_head(path, size=4096):
+    if os.path.isdir(path):  # e.g. a file geodatabase (.gdb): read one of its files
+        with os.scandir(path) as entries:
+            path = next((entry.path for entry in entries if entry.is_file()), None)
+        if path is None:
+            return
     with open(path, "rb") as fh:
         fh.read(size)
 
@@ -46,6 +51,10 @@ def _open_test(path, timeout_s):
     # file drops every lock this process holds on it, including GDAL's.
     if ext in _SQLITE_EXTS and sys.platform == "win32":
         uri = Path(path).as_uri() + "?mode=ro"
+        if path.startswith("\\\\"):
+            # UNC path: SQLite refuses a server name after "file://", it
+            # has to be part of the path ("file:////server/share/...").
+            uri = uri.replace("file://", "file:////", 1)
         con = sqlite3.connect(uri, uri=True, timeout=timeout_s, check_same_thread=False)
         try:
             con.execute("SELECT count(*) FROM sqlite_master").fetchone()
