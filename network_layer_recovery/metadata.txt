@@ -7,7 +7,7 @@ description=Reopens file-based layers on network drives after Windows sleep/hibe
 about=When a project is opened from an SMB share / mapped network drive and the PC sleeps, the GDAL/OGR handles held by QGIS go stale. Even after Windows reconnects the share, some rasters fail to render and some vector layers cannot be edited.
     This plugin detects system resume (Windows power notifications plus a wall-clock gap fallback), waits until the network shares are reachable again (probing in a background thread so QGIS never freezes) and then reopens the data provider of every affected layer. Layers in edit mode are never touched automatically.
     A manual "Recover network layers" command and a "Recover selected layers" command are also provided.
-version=1.2.2
+version=1.2.3
 author=danzig666
 email=5346511+danzig666@users.noreply.github.com
 category=Layers
@@ -18,7 +18,10 @@ repository=https://github.com/danzig666/qgis-network-layer-recovery
 icon=icon.png
 experimental=False
 deprecated=False
-changelog=1.2.2
+changelog=1.2.3
+    - Fix: the map is redrawn when a recovery is cancelled
+    - Fix: selected features stay selected after a recovery (the selection was cleared in every layer of the project)
+    1.2.2
     - Fix: GeoPackage and SQLite layers on network paths such as \\server\share were not reopened (mapped drive letters worked)
     - Fix: a coordinate system set by hand, and the "no data" settings of rasters, were lost when a layer was reopened
     - Fix: layers in file geodatabases (.gdb) were not reopened

@@ -31,6 +31,7 @@ original source on a freshly opened dataset.
 
 import os
 import time
+from contextlib import contextmanager
 
 from qgis.core import (
     Qgis,
@@ -226,6 +227,24 @@ def _nodata_settings(layer):
         return []
     return [(band, provider.useSourceNoDataValue(band), provider.userNoDataValues(band))
             for band in range(1, provider.bandCount() + 1)]
+
+
+@contextmanager
+def keep_selection(layers, check_count=True):
+    """QgsMapLayer.reload() clears the selection: put it back afterwards.
+
+    With check_count, not if the number of features changed: somebody edited the
+    file meanwhile and the ids may belong to other features now.
+    """
+    selected = [(layer, layer.selectedFeatureIds(), layer.featureCount() if check_count else None)
+                for layer in layers
+                if isinstance(layer, QgsVectorLayer) and layer.selectedFeatureCount()]
+    try:
+        yield
+    finally:
+        for layer, ids, count in selected:
+            if count is None or layer.featureCount() == count:
+                layer.selectByIds(ids)
 
 
 def full_reopen(layer, source=None):
@@ -668,7 +687,9 @@ class RecoveryEngine(QObject):
         if not self._queue:
             self._end_phase("recover")
             self._unfreeze()
-            self.iface.mapCanvas().refreshAllLayers()
+            # refreshAllLayers() reloads every layer of the project
+            with keep_selection(QgsProject.instance().mapLayers().values(), check_count=False):
+                self.iface.mapCanvas().refreshAllLayers()
             self._finish()
             return
         item = self._queue.pop(0)
@@ -681,14 +702,16 @@ class RecoveryEngine(QObject):
                 self.status.emit(f"Recovering {done}/{self._queue_total}: {label} "
                                  f"({len(layers)} layer(s))")
                 t0 = time.time()
-                self._recover_sqlite_group(layers)
+                with keep_selection(layers):
+                    self._recover_sqlite_group(layers)
                 self._note_time(time.time() - t0, label, f"reopen {len(layers)} layer(s)")
         else:
             layer = project.mapLayer(item[0])
             if layer is not None:
                 self.status.emit(f"Recovering layers {done}/{self._queue_total}: {layer.name()}")
                 t0 = time.time()
-                self._recover_layer(layer)
+                with keep_selection([layer]):
+                    self._recover_layer(layer)
                 self._note_time(time.time() - t0, layer.name(), "recover")
         self._timer.start(0)  # yield to the event loop between layers
 
@@ -792,8 +815,10 @@ class RecoveryEngine(QObject):
 
     def _unfreeze(self):
         if self._canvas_frozen:
-            self.iface.mapCanvas().freeze(False)
+            canvas = self.iface.mapCanvas()
+            canvas.freeze(False)
             self._canvas_frozen = False
+            canvas.refresh()  # requests made while it was frozen were ignored
 
     def _finish(self):
         report = self._report
